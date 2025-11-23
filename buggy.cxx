@@ -3,167 +3,219 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <condition_variable>
+#include <memory>
+#include <string>
+#include <iostream>
+#include <limits>
 
 struct Word
 {
-  char * data;
+  std::string data;
   int count = 1;
 
-  Word ( char * data_ ) :
-    data( ::strdup(data_) )
+  Word(const std::string& data_) : data(data_)
   {}
   
-  Word () :
-    data(new char[32])
-  {}
+  Word() = default;
 };
 
-static std::vector<Word*> s_wordsArray;
-static Word s_word;
-static int s_totalFound =0;
+static std::vector<std::unique_ptr<Word>> s_wordsArray;
+static std::string s_currentWord;
+static int s_totalFound = 0;
+static bool s_endEncountered = false;
+static std::mutex s_mutex;
+static std::condition_variable s_cvProducer;
+static std::condition_variable s_cvConsumer;
 
 
 // Worker thread: consume words passed from the main thread and insert them
 // in the 'word list' (s_wordsArray), while removing duplicates. Terminate when
 // the word 'end' is encountered.
-static void workerThread ()
+static void workerThread()
 {
-  bool endEncountered = false;
-  bool found = false;
-
-  while (!endEncountered)
+  while (true)
   {
-    if (s_word.data[0]) // Do we have a new word?
+    std::string word;
+    
+    // Wait for a word from the producer
     {
-      // [Change] pass in char* instead of the Word class.
-      Word * w = new Word(s_word.data); // Copy the word
-
-      s_word.data[0] = 0; // Inform the producer that we consumed the word
-
-      // [Change] since we set first character of s_word data to 0, need 
-      // to use dynamic allocated to confirm end.
-      endEncountered = std::strcmp( w->data, "end" ) == 0;
-
-      if (!endEncountered)
+      std::unique_lock<std::mutex> lock(s_mutex);
+      s_cvConsumer.wait(lock, []{ return !s_currentWord.empty() || s_endEncountered; });
+      
+      if (s_endEncountered) {
+        break;
+      }
+      
+      word = std::move(s_currentWord);
+      s_currentWord.clear();
+      s_cvProducer.notify_one();
+    }
+    
+    if (word == "end") {
+      { 
+        std::lock_guard<std::mutex> lock(s_mutex);
+        s_endEncountered = true;
+      }
+      break;
+    }
+    
+    // Do not insert duplicate words
+    bool found = false;
+    { 
+      std::lock_guard<std::mutex> lock(s_mutex);
+      for (auto& p : s_wordsArray)
       {
-        // Do not insert duplicate words
-        // [Change] found need to be false until we really find it.
-        found = false;
-        for ( auto p : s_wordsArray )
+        if (p->data == word)
         {
-          if (!std::strcmp( p->data, w->data ))
-          {
-            ++p->count;
-            found = true;
-            break;
-          }
+          ++p->count;
+          found = true;
+          break;
         }
+      }
 
-        if (!found) {
-          s_wordsArray.push_back( w );
-        }
+      if (!found) {
+        s_wordsArray.emplace_back(std::make_unique<Word>(word));
       }
     }
   }
-};
+}
 
 // Read input words from STDIN and pass them to the worker thread for
 // inclusion in the word list.
 // Terminate when the word 'end' has been entered.
-//
-static void readInputWords ()
+static void readInputWords()
 {
-  bool endEncountered = false;
-  
-  std::thread * worker = new std::thread( workerThread );
+  std::thread worker(workerThread);
 
-  char * linebuf = new char[32];
-  
-  while (!endEncountered)
+  std::string line;
+  while (std::getline(std::cin, line))
   {
-    // [Change] std::gets to std::fgets per https://en.cppreference.com/w/cpp/io/c/gets
-    if (!std::fgets(linebuf, 32, stdin)) // EOF?
-      return;
-    // [Change] strip the newline character
-    int len = strlen(linebuf);
-    if (len > 0 && linebuf[len-1] == '\n') linebuf[len-1] = '\0'; // get rid of newline character
-
-    endEncountered = std::strcmp( linebuf, "end" ) == 0;
-
+    if (line == "end") {
+      // Pass the end signal to the worker
+      { 
+        std::unique_lock<std::mutex> lock(s_mutex);
+        s_cvConsumer.wait(lock, []{ return s_currentWord.empty(); });
+        s_currentWord = std::move(line);
+        s_cvConsumer.notify_one();
+      }
+      break;
+    }
+    
     // Pass the word to the worker thread
-    std::strcpy( s_word.data, linebuf );
-    while (s_word.data[0]); // Wait for the worker thread to consume it
+    { 
+      std::unique_lock<std::mutex> lock(s_mutex);
+      s_cvConsumer.wait(lock, []{ return s_currentWord.empty(); });
+      s_currentWord = std::move(line);
+      s_cvConsumer.notify_one();
+      s_cvProducer.wait(lock, []{ return s_currentWord.empty(); });
+    }
   }
-
-  worker->join(); // Wait for the worker to terminate
+  
+  // Wait for the worker to process the "end" command
+  { 
+    std::unique_lock<std::mutex> lock(s_mutex);
+    s_cvProducer.wait(lock, []{ return s_currentWord.empty(); });
+  }
+  
+  // Ensure worker thread exits
+  { 
+    std::unique_lock<std::mutex> lock(s_mutex);
+    s_endEncountered = true;
+    s_cvConsumer.notify_one();
+  }
+  
+  worker.join(); // Wait for the worker to terminate
 }
 
 // Repeatedly ask the user for a word and check whether it was present in the word list
 // Terminate on EOF
-//
-static void lookupWords ()
+static void lookupWords()
 {
-  bool found;
-  char * linebuf = new char[32];
+  std::string word;
     
   for(;;)
   {
-    // [Change] found need to be set false until we find it.
-    found = false;
-    std::printf( "\nEnter a word for lookup:" );
-    // [Change] also returns when std::scanf receive ctrl-z.
-    int status = std::scanf( "%s", linebuf );
-    if (status == EOF || status == 0) { // I don't know how to generate EOF, but ctrl-z with enter 2 times will generate 0.
+    std::printf("\nEnter a word for lookup:");
+    std::fflush(stdout);
+    
+    // Clear any remaining newline characters from the input buffer
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    
+    if (!std::getline(std::cin, word)) { // Check for EOF or error
       return;
     }
-
-    // Initialize the word to search for
-    Word * w = new Word();
-    std::strcpy( w->data, linebuf );
+    
+    // Skip empty lines
+    if (word.empty()) {
+      continue;
+    }
 
     // Search for the word
-    unsigned i;
-    for ( i = 0; i < s_wordsArray.size(); ++i )
-    {
-      if (std::strcmp( s_wordsArray[i]->data, w->data ) == 0)
+    bool found = false;
+    int count = 0;
+    std::string foundWord;
+    
+    { 
+      std::lock_guard<std::mutex> lock(s_mutex);
+      for (const auto& p : s_wordsArray)
       {
-        found = true;
-        break;
+        if (p->data == word)
+        {
+          found = true;
+          count = p->count;
+          foundWord = p->data;
+          break;
+        }
       }
     }
 
     if (found)
     {
-      std::printf( "SUCCESS: '%s' was present %d times in the initial word list\n",
-                   s_wordsArray[i]->data, s_wordsArray[i]->count );
+      std::printf("SUCCESS: '%s' was present %d times in the initial word list\n",
+                   foundWord.c_str(), count );
       ++s_totalFound;
     }
     else
-      std::printf( "'%s' was NOT found in the initial word list\n", w->data );
+      std::printf("'%s' was NOT found in the initial word list\n", word.c_str());
   }
 }
 
-int main ()
+int main()
 {
   try
   {
     readInputWords();
     
     // Sort the words alphabetically
-    std::sort( s_wordsArray.begin(), s_wordsArray.end() );
+    { 
+      std::lock_guard<std::mutex> lock(s_mutex);
+      std::sort(s_wordsArray.begin(), s_wordsArray.end(),
+                [](const std::unique_ptr<Word>& a, const std::unique_ptr<Word>& b) {
+                  return a->data < b->data;
+                });
+    }
 
     // Print the word list
-    std::printf( "\n=== Word list:\n" );
-    for ( auto p : s_wordsArray )
-      std::printf( "%s %d\n", p->data, p->count );
+    std::printf("\n=== Word list:\n");
+    { 
+      std::lock_guard<std::mutex> lock(s_mutex);
+      for (const auto& p : s_wordsArray)
+        std::printf("%s %d\n", p->data.c_str(), p->count);
+    }
 
     lookupWords();
 
-    printf( "\n=== Total words found: %d\n", s_totalFound );
+    printf("\n=== Total words found: %d\n", s_totalFound);
   }
-  catch (std::exception & e)
+  catch (const std::exception& e)
   {
-    std::printf( "error %s\n", e.what() );
+    std::printf("error: %s\n", e.what());
+  }
+  catch (...)
+  {
+    std::printf("unknown error\n");
   }
   
   return 0;
